@@ -133,3 +133,34 @@ Do not commit virtual environments (`.venv/`, `.venv312/`), generated `results/`
 or accidentally pasted terminal commands saved as files. Recreate dependencies
 from `requirements.lock.txt`. On WSL you can activate your existing `.venv312`
 instead of creating the `.venv` shown in the setup example.
+
+## Repeated, isolated cost measurements
+
+`benchmark_cost.py` provides a separate cost protocol for exact, TMC and
+stratified valuation. It starts a fresh child process for each method, budget,
+and estimator seed; discards one warmup; then records five timed repetitions by
+default. Timing covers valuation only, beginning after imports and fixed-game
+setup. Thus exact and sampled-method times use the same timing boundary. The
+fresh-process RSS includes imports and runtime baseline, but excludes memory
+from other methods or previous runs. This is a process peak, not incremental
+method-only memory.
+
+```bash
+python benchmark_cost.py --output results/cost
+
+```
+
+`cost_raw.csv` contains each observation. `cost_summary.csv` reports median,
+sample standard deviation, and p50/p95/p99 wall time at each budget; summaries
+pool the three estimator seeds and five repetitions. `cost_config.json` records
+the split, budgets, seeds, warmup policy and measurement boundaries. Since
+percentiles come from a small sample, p95 and p99 should be read as descriptive
+values; collect more repetitions if tail latency is a central claim. Use the
+convergence files for valuation quality and the cost files for comparable
+resource measurements. When `results/comparison/convergence.csv` exists, the
+runner also writes `quality_cost_isolated.png`, combining its RMSE values with
+the isolated median times. Recreate only that plot after changing inputs with:
+
+```bash
+python benchmark_cost.py --plot-only --output results/cost
+```
