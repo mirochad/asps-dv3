@@ -1,9 +1,10 @@
 # DV3: exact and approximate Data Shapley
 
-First milestone: exact Shapley for 12 training points with logistic regression.
-This is a baseline, not the complete assignment benchmark. Exact Shapley and
-TMC and balanced stratified convergence are implemented. Noise experiments and
-the assignment's dataset suite are still pending.
+DV3 compares exact Shapley for 12 training points with TMC and balanced
+stratified convergence. The n=12 multi-dataset/noise suite is also implemented.
+TMC is also run at n=500 and n=2,000 on all three datasets and noise rates.
+Exact and stratified pyDVL remain at n=12 for direct comparison with exact
+Shapley.
 
 ## Run
 
@@ -14,6 +15,183 @@ python3 -m venv .venv
 .venv/bin/python -m pytest -q
 .venv/bin/python exact_shapley.py --seed 0 --output results/exact_seed0
 ```
+
+## Hardware, software and reproducibility
+
+The recorded benchmark environment was a Microsoft Windows 11 Pro host
+(version 10.0.26300, build 26300) running Ubuntu 22.04.4 LTS under WSL2
+(kernel 6.18.58.1-microsoft-standard-WSL2). The Windows host CPU was an Intel Core i7-14700KF
+with 20 physical cores and 28 logical processors. Inside WSL, `lscpu` reported
+28 CPUs arranged as 14 cores with 2 threads per core. AVX2 was present in the
+WSL CPU flags. WSL reported about 31 GiB of available RAM. The host disk was a
+Samsung 990 PRO 4 TB NVMe SSD. WSL exposes the disk as a virtual device, so
+the SSD identification comes from the Windows host.
+
+The benchmark virtual environment used Python 3.12.16. Direct dependency
+versions were NumPy 1.26.4, pandas 2.3.3, scikit-learn 1.9.1, SciPy 1.17.1,
+Matplotlib 3.11.2, pyDVL 0.10.0 and pytest 9.2.0. The installed environment
+matched `requirements.lock.txt`, which pins the transitive dependencies too.
+No GPU is used. Docker is not required for this setup.
+
+The repository is <https://github.com/mirochad/asps-dv3.git>. The benchmark
+outputs from the original pilot under `results/tmc/`, `results/comparison/`
+and `results/cost/` were produced from commit
+`cd9424511e4d1eacfb351790163322ff0fe451f7`. The newer dataset-suite outputs
+were generated from the working tree based on that commit. Record the final
+submission commit with `git rev-parse HEAD` after committing the code and
+report changes.
+
+From the repository root in WSL2, the complete setup and experiment commands
+are:
+
+```bash
+python3.12 -m venv .venv312
+.venv312/bin/python -m pip install -r requirements.lock.txt
+.venv312/bin/python -m pytest -q
+.venv312/bin/python exact_shapley.py --seed 0 --output results/exact_seed0
+.venv312/bin/python benchmark_tmc.py --output results/tmc
+.venv312/bin/python benchmark_all.py --output results/comparison
+.venv312/bin/python benchmark_cost.py --output results/cost
+.venv312/bin/python benchmark_dataset_suite.py --output results/dataset_suite
+.venv312/bin/python plot_dataset_convergence.py --input results/dataset_suite --output results/dataset_suite/value_f1_convergence.png
+.venv312/bin/python plot_point_removal.py --suite n12 --input results/dataset_suite --output results/dataset_suite/point_removal.png
+.venv312/bin/python benchmark_dataset_cost.py --output results/dataset_cost
+.venv312/bin/python benchmark_large_tmc.py --output results/large_tmc_final_corrected --jobs 4 --resume
+.venv312/bin/python plot_point_removal.py --suite large --input results/large_tmc_final_corrected --output results/large_tmc_final_corrected/point_removal.png
+```
+
+The exact run uses data/split seed 0. TMC and stratified convergence use fixed
+data/model seed 0 and estimator seeds 0, 1 and 2. TMC checkpoints are 10, 25,
+50, 100 and 200 permutations, with tolerance 0.01 and patience 3. Stratified
+checkpoints are 1, 2, 4, 8 and 16 balanced rounds. The cost runner uses the
+same budgets, one discarded warmup and five measured repetitions per
+estimator seed and budget.
+
+For the cost runner, the first fresh child process for each configuration is
+the discarded warmup. The five measured observations also use fresh child
+processes, while the OS page cache and CPU may remain warm. Timing begins after
+imports and fixed-game setup, and includes valuation and aggregation. These
+are not end-to-end cold-start timings. They are valuation-only timings from
+fresh child processes in a potentially warm system, not cold-disk measurements.
+Peak RSS includes imports and the process runtime baseline. No OS cache flush
+is performed.
+
+## Three-dataset and label-noise suite
+
+The n=12 exact/TMC/stratified suite uses `2dplanes` (OpenML data id 727),
+`electricity` (OpenML data id 44080) and `imdb-embeddings`. The first two use
+numeric OpenML features. IMDb is represented by a 128-dimensional TF-IDF plus
+TruncatedSVD embedding. The vectorizer and SVD are fitted on the official IMDb
+training split with seed 0. IMDb's official test split is divided evenly into
+clean validation and test sets. The other datasets use stratified 60/20/20
+train/validation/test splits with seed 0.
+
+OpenML categorical columns are excluded; non-finite rows are removed before
+splitting. The local IMDb representation uses `TfidfVectorizer` with 8,000
+maximum features, `min_df=3`, `max_df=0.95`, English stop words and sublinear
+term frequency, followed by 128-component `TruncatedSVD` (`n_iter=5`, seed 0).
+The saved `.npz` contains the resulting float32 embeddings. This is a locally
+generated, cached CPU text embedding rather than an embedding downloaded from
+OpenDataVal.
+
+Run the suite from WSL2 with a persistent local data cache:
+
+```bash
+export DV3_DATA_ROOT="$HOME/.cache/asps-dv3"
+.venv312/bin/python dataset_suite.py
+.venv312/bin/python benchmark_dataset_suite.py --output results/dataset_suite
+.venv312/bin/python benchmark_dataset_cost.py --output results/dataset_cost --noise-rates 0 --repetitions 5
+```
+
+The suite runs exact Shapley, TMC and stratified pyDVL at n=12 for clean data
+and target noise rates 5%, 10% and 20%. Noise is injected into training labels
+only. Since rates are discrete at n=12, the implementation flips
+`round(rate * n)` labels and records the realized rate. Thus 5% and 10% each
+flip one of 12 labels (8.33%), while 20% flips two (16.67%). The 0% case is a
+clean-data control. The suite writes convergence, value, stability and
+point-removal CSV files and a quality/cost plot. The separate cost runner
+measures clean data across all three datasets, with one discarded warmup and
+five measured fresh-child runs per configuration. Large n=500 and n=2,000
+sampling runs are not part of this n=12 suite.
+
+For an explicit values/F1 convergence figure on one dataset, run:
+
+```bash
+.venv312/bin/python plot_dataset_convergence.py --input results/dataset_suite \
+  --output results/dataset_suite/value_f1_convergence.png \
+  --dataset 2dplanes --noise-rate 0.20
+```
+
+The figure compares TMC and stratified point-value trajectories with exact
+Shapley values. It shows mean F1 with error bars of plus/minus one standard
+deviation across the three estimator seeds. It uses seed 0 for point-value
+trajectories and plots all 12 points, colored by whether their labels were
+injected as noise.
+
+Generate the required test-accuracy point-removal plots from the saved CSVs:
+
+```bash
+.venv312/bin/python plot_point_removal.py --suite n12 \
+  --input results/dataset_suite --output results/dataset_suite/point_removal.png
+.venv312/bin/python plot_point_removal.py --suite large \
+  --input results/large_tmc_final_corrected \
+  --output results/large_tmc_final_corrected/point_removal.png
+```
+
+Line color shows the target noise rate; solid lines remove high-value points
+first and dashed lines remove low-value points first. Shaded bands show ±1
+standard deviation across estimator seeds; exact Shapley has one deterministic
+run and therefore no band.
+
+## TMC scaling at n=500 and n=2,000
+
+`benchmark_large_tmc.py` runs the sampling-based TMC estimator at both training
+sizes for `2dplanes`, `electricity` and `imdb-embeddings`, with exact 5%, 10%
+and 20% symmetric label-noise counts. Each configuration uses five estimator
+seeds and cumulative checkpoints of 10, 25, 50, 100 and 200 permutations.
+It discards one full-budget fresh-process warmup per dataset/noise/size, then
+uses the five estimator-seed runs as repeated timing observations. Processes
+are fresh; the OS file cache may be warm and is not flushed. The runner reports
+F1 for noisy-label detection, Spearman stability across seeds, point-removal
+accuracy, utility evaluation counts, wall time and process peak RSS. At these
+sizes the requested noise counts are exact (25/50/100 for n=500 and
+100/200/400 for n=2,000).
+
+The completed full sweep is in `results/large_tmc_final_corrected/`. It used
+18 discarded full-budget warmups, then five estimator seeds per dataset/noise/
+size, with four independent worker processes at a time. The OS page cache may
+be warm and was not flushed. Report large-sweep timing as a four-process batch
+run; these times describe concurrent benchmark processes rather than isolated
+single-process latency. A client/server request mode does not apply here.
+
+Run or resume it from WSL2 after setting `DV3_DATA_ROOT` as above:
+
+```bash
+.venv312/bin/python benchmark_large_tmc.py \
+  --output results/large_tmc_final_corrected --jobs 4 --resume
+```
+
+Each dataset/noise/size/seed result is saved separately so the full sweep can
+resume after interruption. To resume explicitly, add `--resume`; use
+`--no-resume` to replace existing per-seed runs. The runner uses four worker
+processes by default; adjust this with `--jobs`. Aggregated outputs include
+`convergence.csv`, `values.csv`, `stability.csv`, `point_removal.csv`,
+`quality_final.csv`, `cost_quality_summary.csv` and `quality_cost.png`.
+The aggregation has 450 convergence rows, 562,500 point-value rows, 900
+pairwise seed-correlation rows, 900 point-removal rows and 90 final quality/cost
+summary rows. `quality_cost.png` plots F1 convergence and quality versus time.
+`point_removal.png` is generated separately with `plot_point_removal.py`.
+
+At 200 permutations, the mean noisy-label F1 across five seeds ranges from
+0.262 to 0.657 over the 18 dataset/size/noise configurations. Mean pairwise
+Spearman correlation across seeds averages 0.410 (range 0.179 to 0.646). At 50%
+point removal, mean test accuracy is 0.565 when removing high-value points
+first and 0.791 when removing low-value points first. Median TMC time at the
+200-permutation checkpoint ranges from 50.6 seconds to 2,870.6 seconds. These
+are four-process batch timings, and TMC uses truncation tolerance 0.01 with
+patience 3; utility-fit counts therefore remain below the untruncated maximum
+in many configurations. Read p95/p99 from `cost_quality_summary.csv` as
+descriptive tail estimates based on five seed-level observations.
 
 The starter dataset is scikit-learn's built-in Breast Cancer dataset (no download).
 Splits are stratified: 60% candidate training pool, 20% validation, 20% test;
@@ -27,6 +205,13 @@ The empty coalition has utility zero; a one-class coalition uses a constant
 classifier. Other coalitions train logistic regression with fixed settings.
 These conventions are part of the game and must stay identical across future
 estimators. Coalition evaluations and actual model fits are counted separately.
+Across all datasets the utility model is `LogisticRegression(solver="liblinear",
+C=1.0, penalty="l2", max_iter=2000, random_state=split_seed)` with the other
+scikit-learn defaults unchanged. A `StandardScaler` is fitted once on each
+selected training set and reused for all coalitions; validation and test
+features use that same transform. The empty coalition has utility zero, and a
+one-class coalition is scored with a constant prediction without fitting a
+logistic model.
 
 Each run writes point values, coalition utilities, split indices and metrics
 under the chosen output directory. Valuation wall time includes data loading,
