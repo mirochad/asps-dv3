@@ -133,23 +133,58 @@ def plot_quality_cost(output="results/dataset_cost"):
     quality_path = root.parent / "dataset_suite" / "convergence.csv"
     quality = pd.read_csv(quality_path)
     keys = ["dataset", "target_noise_rate", "method", "budget", "budget_unit"]
-    quality = quality.groupby(keys, as_index=False).agg(rmse=("rmse", "mean"),
-                                                        f1=("f1", "mean"))
+    quality = quality.groupby(keys, as_index=False).agg(
+        rmse=("rmse", "mean"), f1=("f1", "mean"),
+        f1_std=("f1", "std"))
     joined = quality.merge(costs, on=keys, validate="one_to_one")
     joined.to_csv(root / "quality_cost.csv", index=False)
     clean = joined[joined.target_noise_rate == 0]
-    fig, ax = plt.subplots(figsize=(8, 5))
-    for (dataset, method), group in clean[clean.method != "Exact"].groupby(
-            ["dataset", "method"]):
-        ax.plot(group.wall_seconds_median, group.rmse, "o-",
-                label=f"{dataset} {method}")
-    ax.set(xlabel="Median valuation time (seconds, isolated runs)",
-           ylabel="RMSE versus exact Shapley", title="Clean data, n=12")
-    ax.grid(alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(root / "quality_cost.png", dpi=160)
-    plt.close(fig)
+    if not clean.empty:
+        fig, ax = plt.subplots(figsize=(8, 5))
+        for (dataset, method), group in clean[clean.method != "Exact"].groupby(
+                ["dataset", "method"]):
+            ax.plot(group.wall_seconds_median, group.rmse, "o-",
+                    label=f"{dataset} {method}")
+        ax.set(xlabel="Median valuation time (seconds, isolated runs)",
+               ylabel="RMSE versus exact Shapley", title="Clean data, n=12")
+        ax.grid(alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(root / "quality_cost.png", dpi=160)
+        plt.close(fig)
+
+    noisy = joined[(joined.target_noise_rate > 0) & (joined.method != "Exact")]
+    if not noisy.empty:
+        datasets = list(noisy.dataset.drop_duplicates())
+        fig, axes = plt.subplots(len(datasets), 1, figsize=(9, 12),
+                                 sharey=True, squeeze=False)
+        axes = axes[:, 0]
+        colors = {0.05: "tab:blue", 0.10: "tab:orange", 0.20: "tab:green"}
+        markers = {"TMC": "o", "Stratified": "s"}
+        for ax, dataset in zip(axes, datasets):
+            data = noisy[noisy.dataset == dataset]
+            for (method, rate), group in data.groupby(
+                    ["method", "target_noise_rate"]):
+                group = group.sort_values("budget")
+                f1 = group.f1.to_numpy()
+                f1_std = group.f1_std.fillna(0).to_numpy()
+                yerr = np.vstack([np.minimum(f1_std, f1), f1_std])
+                ax.errorbar(group.wall_seconds_median, f1,
+                            xerr=group.wall_seconds_std, yerr=yerr,
+                            marker=markers[method], color=colors.get(rate),
+                            capsize=2, label=f"{method} {rate:.0%}")
+            ax.set_title(dataset)
+            ax.set_ylabel("Noisy-label F1")
+            ax.set_ylim(-0.02, 1.05)
+            ax.grid(alpha=0.3)
+            ax.legend(fontsize=8, ncol=3)
+        axes[-1].set_xlabel("Median valuation time (seconds, isolated runs)")
+        fig.suptitle("Noisy-label quality versus cost, n=12")
+        fig.tight_layout()
+        fig.savefig(root / "quality_cost_noisy.png", dpi=160)
+        if clean.empty:
+            fig.savefig(root / "quality_cost.png", dpi=160)
+        plt.close(fig)
 
 
 if __name__ == "__main__":

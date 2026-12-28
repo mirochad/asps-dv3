@@ -33,13 +33,14 @@ Matplotlib 3.11.2, pyDVL 0.10.0 and pytest 9.2.0. The installed environment
 matched `requirements.lock.txt`, which pins the transitive dependencies too.
 No GPU is used. Docker is not required for this setup.
 
-The repository is <https://github.com/mirochad/asps-dv3.git>. The benchmark
-outputs from the original pilot under `results/tmc/`, `results/comparison/`
-and `results/cost/` were produced from commit
-`cd9424511e4d1eacfb351790163322ff0fe451f7`. The newer dataset-suite outputs
-were generated from the working tree based on that commit. Record the final
-submission commit with `git rev-parse HEAD` after committing the code and
-report changes.
+The repository is <https://github.com/mirochad/asps-dv3.git>. Original pilot
+outputs under `results/tmc/`, `results/comparison/` and `results/cost/` were
+produced from commit `cd9424511e4d1eacfb351790163322ff0fe451f7`. The full DV3
+dataset suite and large TMC sweep were produced from commit
+`cadf531526016410c7b66fa325edc702fa3d5b9f`. The latest repeated noisy n=12
+cost measurements use that benchmark code; their quality-cost plot and this
+README have subsequent local changes. Record the final submission hash with
+`git rev-parse HEAD` after committing these changes.
 
 From the repository root in WSL2, the complete setup and experiment commands
 are:
@@ -52,13 +53,18 @@ python3.12 -m venv .venv312
 .venv312/bin/python benchmark_tmc.py --output results/tmc
 .venv312/bin/python benchmark_all.py --output results/comparison
 .venv312/bin/python benchmark_cost.py --output results/cost
+.venv312/bin/python dataset_suite.py
 .venv312/bin/python benchmark_dataset_suite.py --output results/dataset_suite
 .venv312/bin/python plot_dataset_convergence.py --input results/dataset_suite --output results/dataset_suite/value_f1_convergence.png
 .venv312/bin/python plot_point_removal.py --suite n12 --input results/dataset_suite --output results/dataset_suite/point_removal.png
 .venv312/bin/python benchmark_dataset_cost.py --output results/dataset_cost
+.venv312/bin/python benchmark_dataset_cost.py --output results/dataset_cost_noisy --noise-rates 0.05 0.10 0.20 --repetitions 5
 .venv312/bin/python benchmark_large_tmc.py --output results/large_tmc_final_corrected --jobs 4 --resume
 .venv312/bin/python plot_point_removal.py --suite large --input results/large_tmc_final_corrected --output results/large_tmc_final_corrected/point_removal.png
 ```
+
+Before running `dataset_suite.py` or either dataset cost command, set the
+persistent cache root with `export DV3_DATA_ROOT="$HOME/.cache/asps-dv3"`.
 
 The exact run uses data/split seed 0. TMC and stratified convergence use fixed
 data/model seed 0 and estimator seeds 0, 1 and 2. TMC checkpoints are 10, 25,
@@ -67,14 +73,19 @@ checkpoints are 1, 2, 4, 8 and 16 balanced rounds. The cost runner uses the
 same budgets, one discarded warmup and five measured repetitions per
 estimator seed and budget.
 
-For the cost runner, the first fresh child process for each configuration is
-the discarded warmup. The five measured observations also use fresh child
-processes, while the OS page cache and CPU may remain warm. Timing begins after
-imports and fixed-game setup, and includes valuation and aggregation. These
-are not end-to-end cold-start timings. They are valuation-only timings from
-fresh child processes in a potentially warm system, not cold-disk measurements.
-Peak RSS includes imports and the process runtime baseline. No OS cache flush
-is performed.
+For timing terminology, a cold-start run would include process startup,
+imports, data loading and game setup after clearing the OS file cache; cold
+start is not measured. A warm run here starts a fresh child process after the
+configuration's discarded warmup, but the OS file cache and CPU caches may
+remain warm. The measured timer starts after imports and fixed-game setup and
+covers valuation and aggregation. No OS cache flush is performed. Therefore
+these are isolated valuation timings, not end-to-end cold-start timings or
+cold-disk measurements. The first fresh child process per configuration is
+discarded as warmup. Peak RSS includes imports and the process runtime baseline.
+The n=12 repeated cost runner executes child measurements sequentially with one
+active benchmark process. There is no client/server service, so closed-loop and
+open-loop request modes do not apply. The large TMC sweep uses four independent
+worker processes; its timings are reported as four-process batch timings.
 
 ## Three-dataset and label-noise suite
 
@@ -101,6 +112,7 @@ export DV3_DATA_ROOT="$HOME/.cache/asps-dv3"
 .venv312/bin/python dataset_suite.py
 .venv312/bin/python benchmark_dataset_suite.py --output results/dataset_suite
 .venv312/bin/python benchmark_dataset_cost.py --output results/dataset_cost --noise-rates 0 --repetitions 5
+.venv312/bin/python benchmark_dataset_cost.py --output results/dataset_cost_noisy --noise-rates 0.05 0.10 0.20 --repetitions 5
 ```
 
 The suite runs exact Shapley, TMC and stratified pyDVL at n=12 for clean data
@@ -113,6 +125,22 @@ point-removal CSV files and a quality/cost plot. The separate cost runner
 measures clean data across all three datasets, with one discarded warmup and
 five measured fresh-child runs per configuration. Large n=500 and n=2,000
 sampling runs are not part of this n=12 suite.
+
+For the noisy n=12 configurations, the separate repeated cost run uses the
+same five-repetition protocol at target noise rates 5%, 10% and 20%. It records
+five fresh-process timings for each estimator seed and budget (15 observations
+per sampled-method summary, five for exact), with one discarded warmup per
+configuration. `results/dataset_cost_noisy/quality_cost_noisy.png` plots noisy-
+label F1 against median isolated valuation time, with timing and seed standard
+deviation error bars.
+For reporting repeated n=12 timings, use `cost_summary.csv`; the wall-time
+columns in `dataset_suite/convergence.csv` are per-seed convergence-run timings,
+not the five-repetition cost summaries. In `quality_cost_noisy.png`, horizontal
+error bars show the sample SD of timing observations (five repetitions per
+seed, 15 observations for sampled methods), and vertical error bars show the
+sample SD of F1 across the three estimator seeds. The p95 and p99 values are
+descriptive tail estimates from 15 observations for sampled methods and five
+for exact Shapley.
 
 For an explicit values/F1 convergence figure on one dataset, run:
 
