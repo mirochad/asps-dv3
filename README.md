@@ -3,14 +3,14 @@
 DV3 compares exact Shapley for 12 training points with TMC and balanced
 stratified convergence. The n=12 multi-dataset/noise suite is also implemented.
 TMC is also run at n=500 and n=2,000 on all three datasets and noise rates.
-Exact and stratified pyDVL remain at n=12 for direct comparison with exact
-Shapley.
+The main direct comparison uses n=12. A separate scaling experiment
+covers n=6, 8, 10 and 12 with all methods and an untruncated control.
 
 ## Run
 
 ```bash
 cd asps-dv3
-python3 -m venv .venv
+python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.lock.txt
 .venv/bin/python -m pytest -q
 .venv/bin/python exact_shapley.py --seed 0 --output results/exact_seed0
@@ -37,10 +37,9 @@ The repository is <https://github.com/mirochad/asps-dv3.git>. Original pilot
 outputs under `results/tmc/`, `results/comparison/` and `results/cost/` were
 produced from commit `cd9424511e4d1eacfb351790163322ff0fe451f7`. The full DV3
 dataset suite and large TMC sweep were produced from commit
-`cadf531526016410c7b66fa325edc702fa3d5b9f`. The latest repeated noisy n=12
-cost measurements use that benchmark code; their quality-cost plot and this
-README have subsequent local changes. Record the final submission hash with
-`git rev-parse HEAD` after committing these changes.
+`cadf531526016410c7b66fa325edc702fa3d5b9f`. The original repeated noisy n=12 measurements are described in commit
+`cea65cf5472e05e37c30c5cbd19ea05c81c9cad0`. Use `git rev-parse HEAD`
+on the submitted revision to identify the updated scripts.
 
 From the repository root in WSL2, the complete setup and experiment commands
 are:
@@ -53,7 +52,9 @@ python3.12 -m venv .venv312
 .venv312/bin/python benchmark_tmc.py --output results/tmc
 .venv312/bin/python benchmark_all.py --output results/comparison
 .venv312/bin/python benchmark_cost.py --output results/cost
+export DV3_DATA_ROOT="$HOME/.cache/asps-dv3"
 .venv312/bin/python dataset_suite.py
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv312/bin/python benchmark_scaling.py
 .venv312/bin/python benchmark_dataset_suite.py --output results/dataset_suite
 .venv312/bin/python plot_dataset_convergence.py --input results/dataset_suite --output results/dataset_suite/value_f1_convergence.png
 .venv312/bin/python plot_point_removal.py --suite n12 --input results/dataset_suite --output results/dataset_suite/point_removal.png
@@ -85,7 +86,7 @@ discarded as warmup. Peak RSS includes imports and the process runtime baseline.
 The n=12 repeated cost runner executes child measurements sequentially with one
 active benchmark process. There is no client/server service, so closed-loop and
 open-loop request modes do not apply. The large TMC sweep uses four independent
-worker processes; its timings are reported as four-process batch timings.
+worker processes; its timings are reported per worker with up to four simultaneous workers.
 
 ## Three-dataset and label-noise suite
 
@@ -118,9 +119,11 @@ export DV3_DATA_ROOT="$HOME/.cache/asps-dv3"
 The suite runs exact Shapley, TMC and stratified pyDVL at n=12 for clean data
 and target noise rates 5%, 10% and 20%. Noise is injected into training labels
 only. Since rates are discrete at n=12, the implementation flips
-`round(rate * n)` labels and records the realized rate. Thus 5% and 10% each
+`floor(rate * n + 0.5)` labels and records the realized rate. Thus 5% and 10% each
 flip one of 12 labels (8.33%), while 20% flips two (16.67%). The 0% case is a
-clean-data control. The suite writes convergence, value, stability and
+clean-data control. For n=12, both one-flip targets use the same point (index 10).
+Plots use realized rates and display this case once, using the 5% timing series.
+The CSVs preserve both target labels. The suite writes convergence, value, stability and
 point-removal CSV files and a quality/cost plot. The separate cost runner
 measures clean data across all three datasets, with one discarded warmup and
 five measured fresh-child runs per configuration. Large n=500 and n=2,000
@@ -166,10 +169,48 @@ Generate the required test-accuracy point-removal plots from the saved CSVs:
   --output results/large_tmc_final_corrected/point_removal.png
 ```
 
-Line color shows the target noise rate; solid lines remove high-value points
+At n=12 color shows realized noise. At larger sizes realized and target rates agree.
+At 100% removal no model can be fitted. CSVs retain the conventional zero for
+compatibility and plots stop at 75%. Solid lines remove high-value points
 first and dashed lines remove low-value points first. Shaded bands show ±1
 standard deviation across estimator seeds; exact Shapley has one deterministic
 run and therefore no band.
+
+## Quality at a common error threshold
+
+The cost runner writes `quality_cost.csv` with precision, recall, F1, RMSE and
+mean pairwise Spearman for sampled methods. Exact is deterministic, so it
+has no seed pairs. In `matched_quality.csv` each method gets the same RMSE
+ceilings (0.005, 0.01 and 0.02). The selected checkpoint has the lowest
+observed median time among those meeting the ceiling on mean RMSE. Missing
+targets are marked `reached=False`. This descriptive comparison uses the
+observed grid without interpolation or a separate tuning set. To regenerate
+these files from matching cost and quality runs, use:
+
+```bash
+.venv312/bin/python benchmark_dataset_cost.py --plot-only --output results/dataset_cost
+.venv312/bin/python benchmark_dataset_cost.py --plot-only --output results/dataset_cost_noisy
+```
+
+## Small-n scaling and truncation control
+
+```bash
+export DV3_DATA_ROOT="$HOME/.cache/asps-dv3"
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 .venv312/bin/python benchmark_scaling.py
+```
+
+On clean 2dplanes, use split seed 0 at n=6, 8, 10 and 12. Each size uses a
+stratified draw from the same training pool. Exact evaluates all subsets.
+TMC and ordinary permutation MC share 50 permutations per seed with respective
+tolerances 0.01 and 0. Stratified uses two balanced rounds. One warmup with
+seed 999999 is discarded per size and method. Five observations use estimator
+seeds 0–4, or five repetitions of the deterministic exact game. Each observation
+runs in a fresh sequential Linux fork with one BLAS thread. Timers exclude
+setup and IPC. RSS includes inherited memory, so compare memory within this
+experiment. The warm/cold cache policy matches the main suite. The outputs in
+`results/scaling/` include values, pairwise stability, raw and summarized costs,
+configuration and `scaling.png`. RMSE and rank correlations use the exact game
+at the same size.
 
 ## TMC scaling at n=500 and n=2,000
 
@@ -199,6 +240,18 @@ Run or resume it from WSL2 after setting `DV3_DATA_ROOT` as above:
   --output results/large_tmc_final_corrected --jobs 4 --resume
 ```
 
+To rebuild summaries without starting any valuation workers, use
+`--aggregate-only` in place of `--resume`. The command checks warmups and
+measured configurations and requires the original worker count. Use a new
+output directory for a different protocol. Read values with
+`pd.read_csv(path, float_precision="round_trip")`. Low-first ranking breaks
+ties by ascending training index. High-first reverses this order. Spearman
+uses average ranks for tied values. Historical workers used unstable sorting,
+so aggregation rebuilds detection metrics from the original point values and
+refits the inexpensive removal models for those workers using the local dataset
+cache. Use the root-level summaries for analysis. Worker CSVs retain their
+original measurements.
+
 Each dataset/noise/size/seed result is saved separately so the full sweep can
 resume after interruption. To resume explicitly, add `--resume`; use
 `--no-resume` to replace existing per-seed runs. The runner uses four worker
@@ -216,7 +269,7 @@ Spearman correlation across seeds averages 0.410 (range 0.179 to 0.646). At 50%
 point removal, mean test accuracy is 0.565 when removing high-value points
 first and 0.791 when removing low-value points first. Median TMC time at the
 200-permutation checkpoint ranges from 50.6 seconds to 2,870.6 seconds. These
-are four-process batch timings, and TMC uses truncation tolerance 0.01 with
+are per-worker valuation times with up to four concurrent processes, and TMC uses truncation tolerance 0.01 with
 patience 3; utility-fit counts therefore remain below the untruncated maximum
 in many configurations. Read p95/p99 from `cost_quality_summary.csv` as
 descriptive tail estimates based on five seed-level observations.

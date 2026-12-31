@@ -114,7 +114,7 @@ def benchmark_dataset_cost(output="results/dataset_cost", split_seed=0,
     costs.to_csv(root / "cost_summary.csv", index=False)
     (root / "cost_config.json").write_text(json.dumps({
         "datasets": DATASETS, "noise_rates": list(noise_rates),
-        "n_train": 12, "split_seed": split_seed,
+        "n_train": 12, "split_seed": split_seed, "noise_seed": 0,
         "estimator_seeds": ESTIMATOR_SEEDS, "repetitions": repetitions,
         "discarded_warmups": 1, "tmc_permutations": PERMUTATIONS,
         "stratified_rounds": STRATIFIED_ROUNDS, "tmc_tolerance": tolerance,
@@ -127,16 +127,49 @@ def benchmark_dataset_cost(output="results/dataset_cost", split_seed=0,
     return costs
 
 
+def matched_quality(joined, thresholds=(.005, .01, .02)):
+    """Fastest measured checkpoint satisfying a shared mean RMSE ceiling."""
+    rows = []
+    for (dataset, rate, method), group in joined.groupby(["dataset", "target_noise_rate", "method"]):
+        for limit in thresholds:
+            feasible = group[group.rmse <= limit].sort_values("wall_seconds_median")
+            row = dict(dataset=dataset, target_noise_rate=rate, method=method,
+                       rmse_limit=limit, reached=not feasible.empty)
+            if not feasible.empty:
+                best = feasible.iloc[0]
+                for col in ("budget", "budget_unit", "rmse", "f1", "wall_seconds_median",
+                            "wall_seconds_std", "utility_evaluations", "model_fits"):
+                    row[col] = best[col]
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def plot_quality_cost(output="results/dataset_cost"):
     root = Path(output)
     costs = pd.read_csv(root / "cost_summary.csv")
     quality_path = root.parent / "dataset_suite" / "convergence.csv"
-    quality = pd.read_csv(quality_path)
+    settings = json.loads((root / "cost_config.json").read_text())
+    settings.setdefault("noise_seed", 0)  # Legacy workers hard-coded seed 0.
+    suite = json.loads(quality_path.with_name("config.json").read_text())
+    for key in ("n_train", "split_seed", "noise_seed", "estimator_seeds", "tmc_tolerance",
+                "tmc_patience", "tmc_permutations", "stratified_rounds"):
+        if settings[key] != suite[key]:
+            raise ValueError(f"Incompatible cost and quality settings for {key}")
+    quality = pd.read_csv(quality_path, float_precision="round_trip")
     keys = ["dataset", "target_noise_rate", "method", "budget", "budget_unit"]
     quality = quality.groupby(keys, as_index=False).agg(
-        rmse=("rmse", "mean"), f1=("f1", "mean"),
+        rmse=("rmse", "mean"), rmse_std=("rmse", "std"),
+        precision=("precision", "mean"), recall=("recall", "mean"), f1=("f1", "mean"),
+        realized_noise_rate=("realized_noise_rate", "first"),
         f1_std=("f1", "std"))
-    joined = quality.merge(costs, on=keys, validate="one_to_one")
+    stability = pd.read_csv(quality_path.with_name("stability.csv"), float_precision="round_trip")
+    stable = stability.groupby(keys, as_index=False).agg(
+        pairwise_spearman=("spearman", "mean"), seed_pairs=("spearman", "size"))
+    joined = costs.merge(quality, how="left", on=keys, validate="one_to_one")
+    joined = joined.merge(stable, how="left", on=keys, validate="one_to_one")
+    if joined.rmse.isna().any() or joined.loc[joined.method != "Exact", "seed_pairs"].isna().any():
+        raise ValueError("Missing quality or stability observations")
+    matched_quality(joined).to_csv(root / "matched_quality.csv", index=False)
     joined.to_csv(root / "quality_cost.csv", index=False)
     clean = joined[joined.target_noise_rate == 0]
     if not clean.empty:
@@ -153,14 +186,15 @@ def plot_quality_cost(output="results/dataset_cost"):
         fig.savefig(root / "quality_cost.png", dpi=160)
         plt.close(fig)
 
-    noisy = joined[(joined.target_noise_rate > 0) & (joined.method != "Exact")]
+    noisy = joined[joined.target_noise_rate > 0].drop_duplicates(
+        ["dataset", "method", "budget", "realized_noise_rate"])
     if not noisy.empty:
         datasets = list(noisy.dataset.drop_duplicates())
         fig, axes = plt.subplots(len(datasets), 1, figsize=(9, 12),
                                  sharey=True, squeeze=False)
         axes = axes[:, 0]
         colors = {0.05: "tab:blue", 0.10: "tab:orange", 0.20: "tab:green"}
-        markers = {"TMC": "o", "Stratified": "s"}
+        markers = {"TMC": "o", "Stratified": "s", "Exact": "*"}
         for ax, dataset in zip(axes, datasets):
             data = noisy[noisy.dataset == dataset]
             for (method, rate), group in data.groupby(
@@ -168,18 +202,18 @@ def plot_quality_cost(output="results/dataset_cost"):
                 group = group.sort_values("budget")
                 f1 = group.f1.to_numpy()
                 f1_std = group.f1_std.fillna(0).to_numpy()
-                yerr = np.vstack([np.minimum(f1_std, f1), f1_std])
+                realized = group.realized_noise_rate.iloc[0]
                 ax.errorbar(group.wall_seconds_median, f1,
-                            xerr=group.wall_seconds_std, yerr=yerr,
+                            xerr=group.wall_seconds_std, yerr=f1_std,
                             marker=markers[method], color=colors.get(rate),
-                            capsize=2, label=f"{method} {rate:.0%}")
+                            capsize=2, label=f"{method} {realized:.2%}")
             ax.set_title(dataset)
             ax.set_ylabel("Noisy-label F1")
-            ax.set_ylim(-0.02, 1.05)
+            ax.margins(y=.1)
             ax.grid(alpha=0.3)
             ax.legend(fontsize=8, ncol=3)
         axes[-1].set_xlabel("Median valuation time (seconds, isolated runs)")
-        fig.suptitle("Noisy-label quality versus cost, n=12")
+        fig.suptitle("n=12 · realized noise · median time and mean F1 ±1 sample SD")
         fig.tight_layout()
         fig.savefig(root / "quality_cost_noisy.png", dpi=160)
         if clean.empty:

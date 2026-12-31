@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from valuation_metrics import noise_scores, removal_scores
 from dataset_suite import build_game_data
 from exact_shapley import shapley_from_utilities
 from stratified_shapley import stratified_shapley
@@ -24,34 +25,10 @@ STRATIFIED_ROUNDS = (1, 2, 4, 8, 16)
 ESTIMATOR_SEEDS = (0, 1, 2)
 
 
-def _noise_scores(values, noisy_indices):
-    k = len(noisy_indices)
-    if k == 0:
-        return dict(noisy_count=0, precision=np.nan, recall=np.nan, f1=np.nan)
-    predicted = set(np.argsort(values)[:k].tolist())
-    truth = set(noisy_indices)
-    true_positive = len(predicted & truth)
-    precision = true_positive / k
-    recall = true_positive / k
-    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-    return dict(noisy_count=k, precision=precision, recall=recall, f1=f1)
-
-
 def _save_removal_rows(game, values, dataset, target_rate, actual_rate, method, seed):
-    rows = []
-    fractions = (0.0, 0.25, 0.5, 0.75, 1.0)
-    for order_name, order in (("high_value_first", np.argsort(values)[::-1]),
-                              ("low_value_first", np.argsort(values))):
-        for fraction in fractions:
-            count = int(round(fraction * game.n))
-            keep = np.asarray(order[count:], dtype=np.int64)
-            accuracy = game.test_accuracy(keep)
-            rows.append(dict(dataset=dataset, target_noise_rate=target_rate,
-                             realized_noise_rate=actual_rate, method=method,
-                             seed=seed, removal_order=order_name,
-                             fraction_removed=fraction, points_removed=count,
-                             test_accuracy=accuracy))
-    return rows
+    return [dict(dataset=dataset, target_noise_rate=target_rate,
+                 realized_noise_rate=actual_rate, method=method, seed=seed, **row)
+            for row in removal_scores(game, values)]
 
 
 def benchmark_dataset_suite(output="results/dataset_suite", split_seed=0,
@@ -68,10 +45,11 @@ def benchmark_dataset_suite(output="results/dataset_suite", split_seed=0,
             noisy_indices = metadata["noisy_indices"]
             utilities = np.asarray([exact_game(mask) for mask in range(1 << 12)])
             exact = shapley_from_utilities(utilities, 12)
-            exact_metrics = _noise_scores(exact, noisy_indices)
+            np.testing.assert_allclose(exact.sum(), utilities[-1] - utilities[0], atol=1e-12, rtol=0)
+            exact_metrics = noise_scores(exact, noisy_indices)
             convergence.append(dict(dataset=dataset, n_train=12,
                 target_noise_rate=target_rate, realized_noise_rate=metadata["realized_noise_rate"],
-                method="Exact", budget=4096, budget_unit="coalitions",
+                method="Exact", seed=split_seed, budget=4096, budget_unit="coalitions",
                 utility_evaluations=int(exact_game.calls), model_fits=int(exact_game.fits),
                 wall_seconds=np.nan, rmse=0.0, spearman=1.0, **exact_metrics))
             values_out.extend(dict(dataset=dataset, target_noise_rate=target_rate,
@@ -91,7 +69,7 @@ def benchmark_dataset_suite(output="results/dataset_suite", split_seed=0,
                         estimator_seed, tolerance=tolerance, patience=3):
                     estimate = snapshot["values"]
                     budget = int(snapshot["permutations"])
-                    metrics = _noise_scores(estimate, noisy_indices)
+                    metrics = noise_scores(estimate, noisy_indices)
                     convergence.append(dict(dataset=dataset, n_train=12,
                         target_noise_rate=target_rate,
                         realized_noise_rate=tmc_meta["realized_noise_rate"],
@@ -118,7 +96,7 @@ def benchmark_dataset_suite(output="results/dataset_suite", split_seed=0,
                         STRATIFIED_ROUNDS, estimator_seed):
                     estimate = snapshot["values"]
                     budget = int(snapshot["rounds"])
-                    metrics = _noise_scores(estimate, noisy_indices)
+                    metrics = noise_scores(estimate, noisy_indices)
                     convergence.append(dict(dataset=dataset, n_train=12,
                         target_noise_rate=target_rate,
                         realized_noise_rate=strat_meta["realized_noise_rate"],
@@ -161,30 +139,35 @@ def benchmark_dataset_suite(output="results/dataset_suite", split_seed=0,
         "tmc_permutations": PERMUTATIONS,
         "stratified_rounds": STRATIFIED_ROUNDS,
         "tmc_tolerance": tolerance, "tmc_patience": 3,
-        "noise_count_rule": "round(rate * n); realized rate saved per run",
+        "noise_count_rule": "floor(rate * n + 0.5)", "ties": "ascending training index",
     }, indent=2))
 
     frame = pd.DataFrame(convergence)
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
-    approximate = frame[frame.method != "Exact"]
-    for (dataset, method, rate), group in approximate.groupby(
-            ["dataset", "method", "target_noise_rate"]):
-        axes[0].plot(group.utility_evaluations, group.rmse, marker="o",
-            label=f"{dataset} {method} {rate:.0%}")
-    axes[0].set(xlabel="Cumulative utility evaluations", ylabel="RMSE vs exact",
-                title="n=12 convergence")
-    axes[0].grid(alpha=0.3)
-    f1_frame = approximate.dropna(subset=["f1"])
-    for method, group in f1_frame.groupby("method"):
-        axes[1].scatter(group.wall_seconds, group.f1, alpha=0.65, label=method)
-    axes[1].set(xlabel="Valuation wall time (seconds)", ylabel="Noisy-label F1",
-                title="Noisy-label quality versus time")
-    axes[1].grid(alpha=0.3)
-    axes[1].legend()
+    plot_convergence_cost(root, frame)
+    return frame
+
+
+def plot_convergence_cost(root, frame):
+    columns = frame.dataset.nunique()
+    fig, grid = plt.subplots(1, columns, figsize=(14 * columns / 3, 4.5), squeeze=False)
+    axes = grid[0]
+    for ax, (dataset, data) in zip(axes, frame.groupby("dataset")):
+        approx = data[data.method != "Exact"]
+        for (method, rate), group in approx.groupby(["method", "realized_noise_rate"]):
+            # Two target rates can represent the same corrupted game.
+            group = group.drop_duplicates(["budget", "seed"])
+            stats = group.groupby("budget").agg(calls=("utility_evaluations", "median"),
+                                                mean=("rmse", "mean"), sd=("rmse", "std"))
+            ax.errorbar(stats.calls, stats["mean"], yerr=stats.sd, capsize=2,
+                        marker="o" if method == "TMC" else "s", label=f"{method} {rate:.2%}")
+        ax.set(title=dataset, xlabel="Median utility evaluations", xscale="log",
+               ylabel="RMSE vs exact")
+        ax.grid(alpha=.25)
+    axes[-1].legend(fontsize=8)
+    fig.suptitle("n=12 · realized noise · mean RMSE ±1 sample SD across estimator seeds")
     fig.tight_layout()
     fig.savefig(root / "quality_cost.png", dpi=160)
     plt.close(fig)
-    return frame
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import pandas as pd
 def plot_convergence(input_dir="results/dataset_suite", output=None,
                     dataset="2dplanes", noise_rate=0.20):
     root = Path(input_dir)
-    values = pd.read_csv(root / "values.csv")
+    values = pd.read_csv(root / "values.csv", float_precision="round_trip")
     convergence = pd.read_csv(root / "convergence.csv")
     if output is None:
         output = root / "value_f1_convergence.png"
@@ -35,6 +35,7 @@ def plot_convergence(input_dir="results/dataset_suite", output=None,
         point_meta = selected.sort_values("budget").groupby("point", as_index=False).tail(1)
         noisy_points = point_meta[point_meta.noisy.astype(bool)].point.astype(int).tolist()
         clean_points = point_meta[~point_meta.noisy.astype(bool)].point.astype(int).tolist()
+        realized = selected.realized_noise_rate.iloc[0]
         shown_points = sorted(noisy_points + clean_points)
 
         value_ax = axes[0, column]
@@ -51,7 +52,7 @@ def plot_convergence(input_dir="results/dataset_suite", output=None,
             value_ax.axhline(exact, color=color, linestyle=":", alpha=0.35)
         value_ax.set(xlabel=budget_unit.replace("_", " ").capitalize(),
             ylabel="Estimated point value",
-            title=f"{title}: values vs exact ({dataset}, {noise_rate:.0%} noise)")
+            title=f"{title}: values vs exact ({dataset}, {realized:.2%} realized)")
         value_ax.grid(alpha=0.25)
         value_ax.legend(fontsize=8)
 
@@ -64,12 +65,12 @@ def plot_convergence(input_dir="results/dataset_suite", output=None,
             yerr=summary["std"].fillna(0), marker="o", capsize=3,
             label="Mean ± 1 SD across 3 seeds")
         axes[1, column].set(xlabel=budget_unit.replace("_", " ").capitalize(),
-            ylabel="Noisy-label F1", ylim=(-0.05, 1.05),
-            title=f"{title}: F1 convergence ({dataset}, {noise_rate:.0%} noise)")
+            ylabel="Noisy-label F1",
+            title=f"{title}: F1 convergence ({dataset}, {realized:.2%} realized)")
         axes[1, column].grid(alpha=0.25)
         axes[1, column].legend(fontsize=8)
 
-    fig.suptitle("DV3 convergence at n=12; dotted lines show exact point values", y=1.01)
+    fig.suptitle("n=12 · point values for seed 0 · dotted lines show exact values", y=1.01)
     fig.tight_layout()
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=170, bbox_inches="tight")

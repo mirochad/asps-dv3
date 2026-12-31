@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from valuation_metrics import noise_scores, removal_scores
 from dataset_suite import build_game_data
 from tmc_shapley import tmc_shapley
 
@@ -26,16 +27,19 @@ ESTIMATOR_SEEDS = (0, 1, 2, 3, 4)
 PERMUTATIONS = (10, 25, 50, 100, 200)
 
 
-def _noise_scores(values, noisy_indices):
-    k = len(noisy_indices)
-    predicted = set(np.argsort(values)[:k].tolist())
-    truth = set(noisy_indices)
-    true_positive = len(predicted & truth)
-    precision = true_positive / k if k else np.nan
-    recall = true_positive / k if k else np.nan
-    f1 = (2 * precision * recall / (precision + recall)
-          if k and precision + recall else (0.0 if k else np.nan))
-    return int(k), float(precision), float(recall), float(f1)
+def _matches(folder, dataset, n, rate, split, seed, checkpoints, tolerance, warmup=False):
+    try:
+        config = json.loads((folder / "config.json").read_text())
+        if warmup and json.loads((folder / "warmup_discarded.json").read_text()).get("discarded") is not True:
+            return False
+        expected = dict(dataset=dataset, n_train=n, target_noise_rate=rate,
+                        split_seed=split, noise_seed=0, estimator_seed=seed,
+                        permutations=list(checkpoints), tolerance=tolerance, patience=3)
+        return (all(config.get(k) == v for k, v in expected.items())
+                and all((folder / name).stat().st_size > 0
+                        for name in ("convergence.csv", "values.csv", "point_removal.csv")))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _run_worker(dataset, n_train, noise_rate, split_seed, estimator_seed,
@@ -50,14 +54,14 @@ def _run_worker(dataset, n_train, noise_rate, split_seed, estimator_seed,
                                 tolerance=tolerance, patience=3):
         estimate = snapshot["values"]
         budget = int(snapshot["permutations"])
-        count, precision, recall, f1 = _noise_scores(estimate, noisy_indices)
+        metrics = noise_scores(estimate, noisy_indices)
         rows.append(dict(dataset=dataset, n_train=n_train,
             target_noise_rate=noise_rate, realized_noise_rate=metadata["realized_noise_rate"],
             seed=estimator_seed, permutations=budget,
             utility_evaluations=game.calls, model_fits=game.fits,
             wall_seconds=snapshot["wall_seconds"],
             truncated_permutations=snapshot["truncated_permutations"],
-            noisy_count=count, precision=precision, recall=recall, f1=f1,
+            **metrics,
             peak_process_rss_mib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024))
         values_out.extend(dict(dataset=dataset, n_train=n_train,
             target_noise_rate=noise_rate,
@@ -66,27 +70,21 @@ def _run_worker(dataset, n_train, noise_rate, split_seed, estimator_seed,
             value=float(value), noisy=bool(i in noisy_indices))
             for i, value in enumerate(estimate))
         if budget == max(checkpoints):
-            for order_name, order in (("high_value_first", np.argsort(estimate)[::-1]),
-                                      ("low_value_first", np.argsort(estimate))):
-                for fraction in (0.0, 0.25, 0.5, 0.75, 1.0):
-                    count_removed = int(round(fraction * game.n))
-                    keep = np.asarray(order[count_removed:], dtype=np.int64)
-                    removal_rows.append(dict(dataset=dataset, n_train=n_train,
-                        target_noise_rate=noise_rate,
-                        realized_noise_rate=metadata["realized_noise_rate"],
-                        seed=estimator_seed, permutations=budget,
-                        removal_order=order_name, fraction_removed=fraction,
-                        points_removed=count_removed,
-                        test_accuracy=game.test_accuracy(keep)))
+            removal_rows.extend(dict(dataset=dataset, n_train=n_train,
+                target_noise_rate=noise_rate, realized_noise_rate=metadata["realized_noise_rate"],
+                seed=estimator_seed, permutations=budget, **row)
+                for row in removal_scores(game, estimate))
 
     run_path = Path(run_dir)
     run_path.mkdir(parents=True, exist_ok=True)
+    # The config is the completion marker. Never resume a partially overwritten run.
+    (run_path / "config.json").unlink(missing_ok=True)
     pd.DataFrame(rows).to_csv(run_path / "convergence.csv", index=False)
     pd.DataFrame(values_out).to_csv(run_path / "values.csv", index=False)
     pd.DataFrame(removal_rows).to_csv(run_path / "point_removal.csv", index=False)
     config = {**metadata, "estimator_seed": estimator_seed,
               "permutations": list(checkpoints), "tolerance": tolerance,
-              "patience": 3}
+              "patience": 3, "ties": "ascending training index"}
     (run_path / "config.json").write_text(json.dumps(config, indent=2))
     print(json.dumps({"dataset": dataset, "n_train": n_train,
         "target_noise_rate": noise_rate, "seed": estimator_seed,
@@ -114,9 +112,18 @@ def benchmark_large_tmc(output="results/large_tmc", split_seed=0,
                         datasets=DATASETS, noise_rates=NOISE_RATES,
                         train_sizes=TRAIN_SIZES, estimator_seeds=ESTIMATOR_SEEDS,
                         checkpoints=PERMUTATIONS, tolerance=0.01, resume=True,
-                        jobs=4):
+                        jobs=4, aggregate_only=False):
+    if jobs < 1 or len(set(estimator_seeds)) != len(estimator_seeds):
+        raise ValueError("Use positive jobs and distinct estimator seeds")
+    if len({f"{rate:.2f}" for rate in noise_rates}) != len(noise_rates):
+        raise ValueError("Noise rates collide in output paths")
     root = Path(output)
     root.mkdir(parents=True, exist_ok=True)
+    previous = root / "config.json"
+    if (resume or aggregate_only) and previous.exists():
+        saved_jobs = json.loads(previous.read_text())["parallel_worker_processes"]
+        if jobs != saved_jobs:
+            raise ValueError("Worker count differs from previous measurements. Use a separate output.")
     script = Path(__file__).resolve()
     warmup_tasks, measurement_tasks = [], []
     for dataset in datasets:
@@ -126,26 +133,20 @@ def benchmark_large_tmc(output="results/large_tmc", split_seed=0,
                 # before collecting the five measured estimator seeds.
                 warmup_dir = (root / "warmups" / dataset /
                               f"noise_{rate:.2f}" / f"n_{n_train}")
-                warmup_config = warmup_dir / "config.json"
-                warmup_done = (warmup_config.exists() and
-                               (warmup_dir / "warmup_discarded.json").exists())
+                warmup_done = _matches(warmup_dir, dataset, n_train, rate, split_seed,
+                                       999999, checkpoints, tolerance, warmup=True)
                 if not (resume and warmup_done):
                     warmup_tasks.append((warmup_dir, dataset, n_train, rate, 999999))
                 for seed in estimator_seeds:
                     run_dir = _run_dir(root, dataset, n_train, rate, seed)
-                    config_path = run_dir / "config.json"
-                    complete = config_path.exists() and all((run_dir / name).exists()
-                        for name in ("convergence.csv", "values.csv", "point_removal.csv"))
-                    if complete:
-                        old_config = json.loads(config_path.read_text(encoding="utf-8"))
-                        complete = (old_config.get("permutations") == list(checkpoints)
-                                    and old_config.get("tolerance") == tolerance
-                                    and old_config.get("split_seed") == split_seed)
+                    complete = _matches(run_dir, dataset, n_train, rate, split_seed,
+                                        seed, checkpoints, tolerance)
                     if resume and warmup_done and complete:
-                        print(f"Resume skipped {dataset} n={n_train} noise={rate:.0%} seed={seed}",
-                              flush=True)
                         continue
                     measurement_tasks.append((run_dir, dataset, n_train, rate, seed))
+
+    if aggregate_only and (warmup_tasks or measurement_tasks):
+        raise ValueError("Incomplete or incompatible runs. Aggregation did not start any workers.")
 
     def run_task(task):
         run_dir, dataset, n_train, rate, seed = task
@@ -178,9 +179,34 @@ def benchmark_large_tmc(output="results/large_tmc", split_seed=0,
             for n_train in train_sizes:
                 for seed in estimator_seeds:
                     run_dir = _run_dir(root, dataset, n_train, rate, seed)
-                    convergence_parts.append(pd.read_csv(run_dir / "convergence.csv"))
-                    value_parts.append(pd.read_csv(run_dir / "values.csv"))
-                    removal_parts.append(pd.read_csv(run_dir / "point_removal.csv"))
+                    config = json.loads((run_dir / "config.json").read_text())
+                    conv, points, removed = (
+                        pd.read_csv(run_dir / name, float_precision="round_trip")
+                        for name in ("convergence.csv", "values.csv", "point_removal.csv"))
+                    if sorted(conv.permutations) != sorted(checkpoints):
+                        raise ValueError(f"Unexpected checkpoints in {run_dir}")
+                    for budget in checkpoints:
+                        part = points[points.permutations == budget].sort_values("point")
+                        if (not np.array_equal(part.point, np.arange(n_train))
+                                or not np.isfinite(part.value).all()
+                                or part.point[part.noisy].tolist() != config["noisy_indices"]):
+                            raise ValueError(f"Invalid point data in {run_dir}")
+                        estimate = part.value.to_numpy()
+                        for name, value in noise_scores(estimate, config["noisy_indices"]).items():
+                            conv.loc[conv.permutations == budget, name] = value
+                        if budget == max(checkpoints) and "ties" not in config:
+                            # Historical workers used unstable sorting. Re-evaluate only
+                            # the inexpensive removal models, preserving all raw files.
+                            game, _, meta = build_game_data(dataset, n_train, rate, split_seed)
+                            if any(meta[k] != config[k] for k in ("dataset_indices", "noisy_indices")):
+                                raise ValueError(f"Training set mismatch in {run_dir}")
+                            removed = pd.DataFrame([dict(dataset=dataset, n_train=n_train,
+                                target_noise_rate=rate, realized_noise_rate=meta["realized_noise_rate"],
+                                seed=seed, permutations=budget, **row)
+                                for row in removal_scores(game, estimate)])
+                    convergence_parts.append(conv)
+                    value_parts.append(points)
+                    removal_parts.append(removed)
     convergence = pd.concat(convergence_parts, ignore_index=True)
     values = pd.concat(value_parts, ignore_index=True)
     removal = pd.concat(removal_parts, ignore_index=True)
@@ -200,25 +226,9 @@ def benchmark_large_tmc(output="results/large_tmc", split_seed=0,
                 spearman=float(spearmanr(by_seed[seed_a], by_seed[seed_b]).statistic)))
     pd.DataFrame(stability).to_csv(root / "stability.csv", index=False)
 
-    final = values[values.permutations == max(checkpoints)]
-    quality_rows = []
-    for keys, group in final.groupby(["dataset", "n_train", "target_noise_rate", "seed"]):
-        dataset, n_train, rate, seed = keys
-        _, _, metadata = build_game_data(dataset, int(n_train), float(rate),
-                                          split_seed, noise_seed=0)
-        noisy = set(metadata["noisy_indices"])
-        by_point = group.sort_values("point")
-        estimate = by_point.value.to_numpy()
-        tp = len(set(np.argsort(estimate)[:len(noisy)]) & noisy)
-        precision = tp / len(noisy) if noisy else np.nan
-        recall = precision
-        f1 = (2 * precision * recall / (precision + recall)
-              if noisy and precision + recall else (0.0 if noisy else np.nan))
-        quality_rows.append(dict(dataset=dataset, n_train=n_train,
-            target_noise_rate=rate, realized_noise_rate=metadata["realized_noise_rate"],
-            seed=seed, noisy_count=len(noisy), precision=precision,
-            recall=recall, f1=f1))
-    quality = pd.DataFrame(quality_rows)
+    quality = convergence.loc[convergence.permutations == max(checkpoints),
+        ["dataset", "n_train", "target_noise_rate", "realized_noise_rate", "seed",
+         "noisy_count", "precision", "recall", "f1"]]
     quality.to_csv(root / "quality_final.csv", index=False)
     summary = convergence.groupby(["dataset", "n_train", "target_noise_rate",
                                    "permutations"], as_index=False).agg(
@@ -237,7 +247,8 @@ def benchmark_large_tmc(output="results/large_tmc", split_seed=0,
         "training_sizes": list(train_sizes), "split_seed": split_seed,
         "noise_seed": 0, "estimator_seeds": list(estimator_seeds),
         "permutation_checkpoints": list(checkpoints), "tmc_tolerance": tolerance,
-        "tmc_patience": 3, "noise_count_rule": "round(rate * n); actual count/rate saved",
+        "tmc_patience": 3, "noise_count_rule": "floor(rate * n + 0.5)",
+        "ties": "ascending training index", "float_precision": "round_trip",
         "parallel_worker_processes": jobs,
         "discarded_warmups": 1,
         "warmup_scope": "one fresh-process full-budget run per dataset/noise/size; excluded from summaries",
@@ -251,26 +262,22 @@ def benchmark_large_tmc(output="results/large_tmc", split_seed=0,
 
 
 def _plot_large(root, convergence):
-    fig, axes = plt.subplots(1, 2, figsize=(13, 5))
-    colors = {"2dplanes": "tab:blue", "electricity": "tab:orange",
-              "imdb-embeddings": "tab:green"}
-    for (dataset, n_train, rate), group in convergence.groupby(
+    datasets = sorted(convergence.dataset.unique())
+    fig, axes = plt.subplots(len(datasets), 2, figsize=(12, 4*len(datasets)), squeeze=False)
+    for (dataset, n, rate), group in convergence.groupby(
             ["dataset", "n_train", "target_noise_rate"]):
-        summary = group.groupby("permutations", as_index=False).f1.mean()
-        axes[0].plot(summary.permutations, summary.f1, "o",
-            color=colors.get(dataset), linestyle="-" if n_train == 500 else "--",
-            label=f"{dataset} n={n_train} noise={rate:.0%}")
-        cost = group.groupby("permutations", as_index=False).wall_seconds.median()
-        axes[1].plot(cost.wall_seconds, summary.f1, "o",
-            color=colors.get(dataset), linestyle="-" if n_train == 500 else "--",
-            label=f"{dataset} n={n_train} noise={rate:.0%}")
-    axes[0].set(xlabel="TMC permutations", ylabel="Noisy-label F1",
-                title="TMC noise-detection convergence")
-    axes[1].set(xlabel="Median valuation wall time (seconds)",
-                ylabel="Noisy-label F1", title="TMC quality versus cost")
-    for axis in axes:
-        axis.grid(alpha=0.3)
-        axis.legend(fontsize=6, ncol=2)
+        summary = group.groupby("permutations").agg(
+            f1=("f1", "mean"), sd=("f1", "std"), seconds=("wall_seconds", "median"))
+        for ax, x, label in zip(axes[datasets.index(dataset)], (summary.index, summary.seconds),
+                               ("TMC permutations", "Median worker wall time (s)")):
+            ax.errorbar(x, summary.f1, yerr=summary.sd.fillna(0), capsize=2, marker="o",
+                        linestyle="-" if n == 500 else "--",
+                        color={.05: "C0", .10: "C1", .20: "C2"}.get(rate),
+                        label=f"n={n}, {rate:.0%}")
+            ax.set(xlabel=label, ylabel="Noisy-label F1", title=dataset)
+            ax.grid(alpha=.25)
+    axes[0, 0].legend(fontsize=8, ncol=2)
+    fig.suptitle("TMC convergence and cost · mean F1 ±1 sample SD across seeds")
     fig.tight_layout()
     fig.savefig(root / "quality_cost.png", dpi=160)
     plt.close(fig)
@@ -295,6 +302,8 @@ if __name__ == "__main__":
     resume_group = parser.add_mutually_exclusive_group()
     resume_group.add_argument("--resume", action="store_true", default=True)
     resume_group.add_argument("--no-resume", action="store_false", dest="resume")
+    parser.add_argument("--aggregate-only", action="store_true",
+                        help="Require compatible completed runs and never start valuation workers")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
     if args.worker:
@@ -304,4 +313,4 @@ if __name__ == "__main__":
     else:
         benchmark_large_tmc(args.output, args.split_seed, args.datasets,
             args.noise_rates, args.train_sizes, args.estimator_seeds,
-            args.checkpoints, args.tolerance, args.resume, args.jobs)
+            args.checkpoints, args.tolerance, args.resume, args.jobs, args.aggregate_only)
